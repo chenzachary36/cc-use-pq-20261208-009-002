@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename,unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {canonicalMarks,summarizeEvidence} from './pattern.js';
+import {canonicalMarks,summarizeEvidence,verifySeamReferences,renderTile} from './pattern.js';
+import {canonicalReferences,isEdgeMark} from '../workbench/tools/seam.js';
 
 export class RecordProblem extends Error {
   constructor(status,message) {
@@ -20,6 +21,30 @@ function identity(value,field) {
 
 function fingerprint(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function emptyRefs() {
+  return {links: [], checks: []};
+}
+
+function normalizeRefs(roll, marks, refs) {
+  if (refs === undefined || refs === null) return emptyRefs();
+  if (typeof refs !== 'object' || Array.isArray(refs)) throw new RecordProblem(400,'接缝证据结构无效');
+  try {
+    const result = canonicalReferences(roll, marks, refs.links ?? [], refs.checks ?? []);
+    return {
+      links: result.links.map(({a, b, seam}) => ({
+        a: {tile: a.tile, kind: a.kind, x: a.x, y: a.y},
+        b: {tile: b.tile, kind: b.kind, x: b.x, y: b.y}, seam,
+      })),
+      checks: result.checks.map(({a, b, seam}) => ({
+        a: {tile: a.tile, kind: a.kind, x: a.x, y: a.y},
+        b: {tile: b.tile, kind: b.kind, x: b.x, y: b.y}, seam,
+      })),
+    };
+  } catch (error) {
+    throw new RecordProblem(400, error.message);
+  }
 }
 
 function commitFile(filename,data) {
@@ -45,9 +70,11 @@ function verifyStored(item,roll) {
   identity(item.student,'学生编号');
   identity(item.id.slice(item.student.length + 1),'请求编号');
   const marks = canonicalMarks(roll,item.marks);
-  const accuracy = summarizeEvidence(roll,marks);
-  if (fingerprint(marks) !== item.content ||
-      Object.keys(accuracy).some(key => accuracy[key] !== item.accuracy?.[key])) {
+  const refs = normalizeRefs(roll,marks,item.refs);
+  const accuracy = summarizeEvidence(roll,marks,refs);
+  if (fingerprint({marks,refs}) !== item.content ||
+      Object.keys(accuracy).some(key => key !== 'seams' && accuracy[key] !== item.accuracy?.[key]) ||
+      JSON.stringify(accuracy.seams) !== JSON.stringify(item.accuracy?.seams)) {
     throw new Error('留存提交与标记不一致');
   }
   if (item.state === 'submitted') {
@@ -93,13 +120,18 @@ export async function openRecords(directory,roll) {
     return result;
   }
   return {
-    submit(input) {
+    async submit(input) {
       const student = identity(input.student,'学生编号');
       const request = identity(input.request,'请求编号');
       if (input.roll !== roll.id) throw new RecordProblem(409,'练习版本已改变');
       const marks = canonicalMarks(roll,input.marks);
+      let refs = normalizeRefs(roll,marks,input.refs);
+      if (refs.links.length || refs.checks.length) {
+        // 每条证据都用真实渲染像素独立复核，缓存保证同卷不重复渲染。
+        refs = await verifySeamReferences(roll,marks,refs,renderTile);
+      }
       const id = student + '.' + request;
-      const content = fingerprint(marks);
+      const content = fingerprint({marks,refs});
       return transact(next => {
         const existing = next.get(id);
         if (existing) {
@@ -107,8 +139,8 @@ export async function openRecords(directory,roll) {
           return existing;
         }
         const item = {
-          id,student,roll:roll.id,revision:1,state:'submitted',marks,content,
-          accuracy:summarizeEvidence(roll,marks),decision:null,
+          id,student,roll:roll.id,revision:1,state:'submitted',marks,refs,content,
+          accuracy:summarizeEvidence(roll,marks,refs),decision:null,
         };
         next.set(id,item);
         return item;
@@ -137,10 +169,22 @@ export async function openRecords(directory,roll) {
         throw new RecordProblem(400,'未知复核状态');
       }
       return [...records.values()]
-        .filter(item => !state || item.state === state)
-        .map(({id,student,state,revision,roll,accuracy}) =>
-          ({id,student,state,revision,roll,marked:accuracy.marked}),
-        );
+        .map(entry => {
+          const {id,student,state,revision,accuracy,refs,marks} = entry;
+          const confirmed = new Set();
+          for (const group of [refs.links, refs.checks]) {
+            for (const pair of group) for (const ref of [pair.a, pair.b]) {
+              confirmed.add([ref.tile,ref.kind,ref.x,ref.y].join(':'));
+            }
+          }
+          const pending = marks.filter(mark => {
+            const onSeam = (roll.seams ?? []).some(seam => isEdgeMark(mark, roll.tiles, seam));
+            return onSeam && !confirmed.has([mark.tile,mark.kind,mark.x,mark.y].join(':'));
+          }).length;
+          return {id,student,state,revision,roll:roll.id,marked:accuracy.marked,
+            linked:refs.links.length,separate:refs.checks.length,pending};
+        })
+        .filter(item => !state || item.state === state);
     },
     get(id) {
       const entry = records.get(id);
@@ -154,5 +198,6 @@ export function receipt(record) {
   return {
     id:record.id, roll:record.roll, revision:record.revision,
     state:record.state, marked:record.marks.length,
+    linked:record.refs.links.length, separate:record.refs.checks.length,
   };
 }

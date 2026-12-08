@@ -23,3 +23,13 @@ canvas[hidden] {display:none}
 #review-detail {margin-top:.5rem}
 #review-detail textarea {display:block;width:min(100%,500px);margin:.6rem 0}
 #review-detail li {margin-block:.3rem}
+#seam-list {list-style:none;padding:0;margin:.5rem 0;display:grid;gap:.45rem}
+.seam-row {display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;padding:.45rem;border:1px solid #d4e0e7;border-radius:.4rem;background:#f8fbfd}
+.seam-row[data-seam-state="linked"] {border-color:#2e9e5b;background:#eef8f1}
+.seam-row[data-seam-state="separate"] {border-color:#d9822b;background:#fdf4ea}
+.seam-row[data-seam-state="pending"] {border-color:#ffce42;background:#fffaf0}
+.evidence-row[data-evidence="linked"] {border-left:4px solid #2e9e5b;padding-left:.5rem}
+.evidence-row[data-evidence="separate"] {border-left:4px solid #d9822b;padding-left:.5rem}
+.evidence-row[data-evidence="pending"] {border-left:4px solid #ffce42;padding-left:.5rem}
+#review-detail canvas {margin:.4rem .4rem .4rem 0}
+#seam-status {font-weight:600}

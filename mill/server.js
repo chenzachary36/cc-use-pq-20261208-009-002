@@ -121,7 +121,7 @@ export async function startMill(folder,options={}) {
           item = await records.submit(body);
         } catch (error) {
           if (error instanceof RecordProblem) throw error;
-          if (/标记|分类/.test(error.message)) throw new RecordProblem(400,error.message);
+          if (/标记|分类|接缝|相邻|边缘|证据/.test(error.message)) throw new RecordProblem(400,error.message);
           throw error;
         }
         json(response,200,receipt(item));

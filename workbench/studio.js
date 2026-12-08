@@ -1,13 +1,15 @@
-import {element,control,optionList,api,post,position,tileBytes,paint} from './view.js';
+import {element,control,optionList,api,post,position,tileStore,paint} from './view.js';
 
 const root = document.querySelector('main');
 const output = document.querySelector('#status');
-const state = {roll:null,current:null,pixels:null,marks:[],selection:0,analysis:0,submission:null};
+const state = {roll:null,current:null,pixels:null,marks:[],selection:0,analysis:0,submission:null,
+  store:null,seam:null,refs:{links:[],checks:[]}};
 const canvas = element('canvas','',{id:'swatch','aria-label':'练习布面'});
 const tiles = element('nav','',{id:'tiles','aria-label':'练习图块'});
 const classify = optionList('classify',[['break','断纱'],['stain','污点'],['knot','结节']]);
 const controls = element('section','',{class:'controls'});
 const analysis = control('亮度分析','analysis-open');
+const seamButton = control('接缝核对','seam-open');
 const remove = control('撤销最后标记','undo');
 const submit = control('提交复核','submit');
 const review = control('教师复核','review-open');
@@ -16,13 +18,16 @@ const student = element('input','',{id:'student',value:'student-demo',maxlength:
 const summary = element('output','标记 0 处',{id:'mark-count'});
 const picture = element('section','',{class:'picture'});
 picture.append(canvas);
-controls.append(classify,analysis,remove,student,submit,summary);
+controls.append(classify,analysis,seamButton,remove,student,submit,summary);
 if (document.body.dataset.station === 'review') controls.append(review);
 root.append(tiles,controls,picture,feedback);
 
 function redraw() {
   if (state.current && state.pixels) {
-    paint(canvas,state.current,state.pixels,state.marks.filter(mark => mark.tile === state.current.id));
+    const statuses = state.seam ? state.seam.statuses() : state.marks.map(()=>'interior');
+    const visible = state.marks.map((mark,index)=>({...mark,status:statuses[index]}))
+      .filter(mark=>mark.tile === state.current.id);
+    paint(canvas,state.current,state.pixels,visible);
   }
   summary.textContent = '标记 ' + state.marks.length + ' 处';
   summary.dataset.amount = state.marks.length;
@@ -37,6 +42,7 @@ async function selectTile(tile) {
   state.pixels = null;
   canvas.dataset.ready = 'false';
   feedback.replaceChildren();
+  state.seam = null;
   analysis.disabled = true;
   for (const button of tiles.querySelectorAll('button')) {
     button.setAttribute('aria-pressed',String(button.dataset.tile === tile.id));
@@ -44,7 +50,7 @@ async function selectTile(tile) {
   output.textContent = '正在载入 ' + tile.id;
   performance.mark('tile-begin');
   try {
-    const pixels = await tileBytes(state.roll.id,tile);
+    const pixels = await state.store.load(tile);
     if (selected !== state.selection) return;
     state.pixels = pixels;
     redraw();
@@ -73,6 +79,7 @@ canvas.addEventListener('click',event => {
     state.marks.push(mark);
     state.submission = null;
     redraw();
+    state.seam?.refresh();
   }
 });
 
@@ -81,6 +88,25 @@ remove.addEventListener('click',() => {
   state.marks.pop();
   state.submission = null;
   redraw();
+  state.seam?.refresh();
+});
+
+seamButton.addEventListener('click',async () => {
+  const count = ++state.analysis;
+  performance.mark('seam-open-begin');
+  try {
+    const tool = await import('./tools/seam-panel.js');
+    if (count !== state.analysis) return;
+    state.seam = tool.mountSeams(feedback,state.roll,
+      {get marks(){return state.marks;}},state.store,refs => {
+        state.refs = refs;
+        state.submission = null;
+        redraw();
+      });
+    redraw();
+  } catch (error) {
+    if (count === state.analysis) output.textContent = error.message;
+  }
 });
 
 analysis.addEventListener('click',async () => {
@@ -114,8 +140,10 @@ student.addEventListener('change',() => {
 
 submit.addEventListener('click',async () => {
   if (!state.roll || state.submission?.sending) return;
+  const refs = state.seam ? state.seam.references() : state.refs;
   if (!state.submission) {
-    state.submission = {request:crypto.randomUUID(),student:student.value,roll:state.roll.id,marks:[...state.marks]};
+    state.submission = {request:crypto.randomUUID(),student:student.value,roll:state.roll.id,
+      marks:[...state.marks],refs};
   }
   const current = state.submission;
   current.sending = true;
@@ -125,10 +153,12 @@ submit.addEventListener('click',async () => {
   performance.mark('submit-begin');
   try {
     const receipt = await post('/api/submissions',{
-      request:current.request,student:current.student,roll:current.roll,marks:current.marks,
+      request:current.request,student:current.student,roll:current.roll,
+      marks:current.marks,refs,
     });
     output.dataset.receipt = receipt.id;
-    output.textContent = '已提交 ' + receipt.marked + ' 个标记';
+    output.textContent = '已提交 ' + receipt.marked + ' 个标记，连续证据 ' +
+      receipt.linked + ' 条、独立核对 ' + receipt.separate + ' 条';
     performance.mark('submit-end');
   } catch (error) {
     output.textContent = error.message;
@@ -142,6 +172,7 @@ submit.addEventListener('click',async () => {
 async function boot() {
   try {
     state.roll = await api('/api/roll');
+    state.store = tileStore(state.roll.id);
     document.querySelector('#roll-title').textContent = state.roll.title;
     for (const tile of state.roll.tiles) {
       const choice = control(tile.id);

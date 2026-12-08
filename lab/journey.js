@@ -96,8 +96,9 @@ async function review(page,source,id,tile) {
   await page.locator('#review-open').click();
   await page.locator('[data-review]').click();
   await page.waitForFunction(id => document.querySelector('#review-detail')?.dataset.record === id,id);
-  await page.locator('[data-preview="' + tile.id + '"]').click();
-  await page.waitForFunction(id => document.querySelector('#review-canvas')?.dataset.tile === id,tile.id);
+  await page.locator('[data-preview="' + tile.id + '"]').first().click();
+  await page.waitForFunction(id =>
+    [...document.querySelectorAll('#review-detail canvas')].some(canvas => canvas.dataset.tile === id),tile.id);
   await page.locator('#teacher-note').fill('样本复核完成');
   await page.locator('#decision-accepted').click();
   await page.locator('#review-list [data-state="accepted"]').waitFor();

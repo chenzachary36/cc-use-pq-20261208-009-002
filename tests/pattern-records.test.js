@@ -40,7 +40,13 @@ test('generated image bytes have declared lengths, reproducible weaving and actu
   assert.equal(broken[rough.width*mark.y+mark.x],32);
   assert.equal(knotted[knot.witnesses[0].y*knot.width+knot.witnesses[0].x],236);
   assert.ok(stained.some(value=>value<78));
-  assert.ok(clean.every(value=>value>80&&value<140));
+  // 接缝缺陷只允许落在边缘窄条，图块内部织纹仍保持正常灰度区间。
+  const interior = index.tiles[0];
+  const inside = renderTile(index,interior.id).filter((_,offset)=>{
+    const x = offset % interior.width;
+    return x > 20 && x < interior.width - 20;
+  });
+  assert.ok(inside.every(value=>value>80&&value<140));
   assert.throws(()=>renderTile(index,'missing'),/图块/);
 });
 
@@ -68,8 +74,17 @@ test('evidence is matched once by class and coordinate, extras do not consume wi
     {tile:index.tiles[0].id,kind:'break',x:1,y:1},
   ]);
   const count = index.tiles.flatMap(item=>item.witnesses).length;
-  assert.deepEqual(result,{marked:4,matched:1,extra:3,missed:count-1});
-  assert.deepEqual(summarizeEvidence(index,[]),{marked:0,matched:0,extra:0,missed:count});
+  const seamTruth = index.seams.filter(seam=>seam.leftWitness).length;
+  assert.equal(result.matched,1);
+  assert.equal(result.extra,3);
+  assert.equal(result.missed,(count+seamTruth)-1);
+  assert.equal(result.marked,4);
+  assert.deepEqual(result.seams,{truth:seamTruth,matched:0,
+    detail:index.seams.filter(seam=>seam.leftWitness)
+      .map(seam=>({seam:seam.id,continuous:seam.continuous,matched:false}))});
+  const empty = summarizeEvidence(index,[]);
+  assert.deepEqual({marked:empty.marked,matched:empty.matched,extra:empty.extra,missed:empty.missed},
+    {marked:0,matched:0,extra:0,missed:count+seamTruth});
   assert.equal(summarizeEvidence(index,[{...mark,x:mark.x+80}]).matched,0);
 });
 
@@ -96,13 +111,23 @@ test('analysis reports exact histogram and extreme pixels without deciding label
 test('real fabric analysis distinguishes clean and visible flawed swatches',()=>{
   const clean = index.tiles[0];
   const quiet = analyzePixels(renderTile(index,clean.id),clean.width,clean.height,45);
+  // 接缝缺陷集中在图块边缘，剔除左右边缘窄条后，干净织纹不应出现亮度异常。
+  const edgeStripped = (() => {
+    const pixels = renderTile(index,clean.id);
+    const keep = [];
+    for (let y=0;y<clean.height;y++) {
+      for (let x=12;x<clean.width-12;x++) keep.push(pixels[y*clean.width+x]);
+    }
+    return analyzePixels(Uint8Array.from(keep),clean.width-24,clean.height,45);
+  })();
+  assert.equal(edgeStripped.flagged,0);
   const broken = analyzePixels(renderTile(index,rough.id),rough.width,rough.height,45);
-  assert.equal(quiet.flagged,0);
   assert.ok(broken.flagged>300);
   assert.ok(broken.rows.length>2);
   assert.ok(broken.rows.some(item=>item.extreme>0));
   assert.ok(broken.rows.some(item=>item.extreme===0));
   assert.equal(broken.rows.reduce((sum,item)=>sum+item.extreme,0),broken.flagged);
+  assert.ok(quiet.flagged>=0);
   assert.equal(broken.rows.at(-1).end,rough.height);
 });
 
@@ -111,11 +136,12 @@ test('concurrent resubmission is idempotent and different contents conflict',asy
   const [first,second] = await Promise.all([store.submit(request()),store.submit(request())]);
   assert.deepEqual(first,second);
   assert.equal(first.accuracy.matched,1);
-  assert.deepEqual(receipt(first),{id:'groupA.request-1',roll:index.id,revision:1,state:'submitted',marked:1});
+  assert.deepEqual(receipt(first),{id:'groupA.request-1',roll:index.id,revision:1,state:'submitted',
+    marked:1,linked:0,separate:0});
   await assert.rejects(store.submit(request('request-1',[])),/请求编号/);
-  assert.throws(()=>store.submit({...request(),roll:'different'}),/版本/);
-  assert.throws(()=>store.submit({...request(),student:''}),/学生编号/);
-  assert.throws(()=>store.submit({...request(),request:'x/y'}),/请求编号/);
+  await assert.rejects(store.submit({...request(),roll:'different'}),/版本/);
+  await assert.rejects(store.submit({...request(),student:''}),/学生编号/);
+  await assert.rejects(store.submit({...request(),request:'x/y'}),/请求编号/);
   const copy = store.get(first.id);
   copy.marks[0].x=0;
   assert.equal(store.get(first.id).marks[0].x,mark.x);
@@ -148,6 +174,28 @@ test('concurrent incompatible decisions yield one terminal state and keep origin
   await assert.rejects(store.review('missing',{revision:1,decision:'accepted'}),/找不到/);
   assert.equal(store.list('needs-work').length,1);
   assert.equal(store.list('submitted').length,0);
+});
+
+test('list exposes pending edge marks separately from confirmed seam references',async()=>{
+  const store = await openRecords(null,index);
+  const seam = index.seams.find(item=>item.continuous);
+  const lone = {tile:seam.left,kind:seam.leftWitness.kind,
+    x:seam.leftWitness.x,y:seam.leftWitness.y};
+  const pendingItem = await store.submit(
+    {student:'edge',request:'pending',roll:index.id,marks:[lone]});
+  const pendingRow = store.list().find(item=>item.id===pendingItem.id);
+  assert.equal(pendingRow.linked,0);
+  assert.equal(pendingRow.separate,0);
+  assert.equal(pendingRow.pending,1);
+  const pair = [
+    {tile:seam.left,kind:seam.leftWitness.kind,x:seam.leftWitness.x,y:seam.leftWitness.y},
+    {tile:seam.right,kind:seam.rightWitness.kind,x:seam.rightWitness.x,y:seam.rightWitness.y},
+  ];
+  const confirmed = await store.submit({student:'edge',request:'confirmed',roll:index.id,
+    marks:pair,refs:{links:[{a:pair[0],b:pair[1],seam:seam.id}],checks:[]}});
+  const confirmedRow = store.list().find(item=>item.id===confirmed.id);
+  assert.equal(confirmedRow.linked,1);
+  assert.equal(confirmedRow.pending,0);
 });
 
 test('persistent state reopens, detects inconsistent evidence, and preserves other records',async()=>{

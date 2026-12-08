@@ -45,12 +45,34 @@ export function paint(canvas,shape,pixels,marks=[]) {
   }
   context.putImageData(frame,0,0);
   context.lineWidth = 2;
-  context.strokeStyle = '#ffce42';
   for (const mark of marks) {
+    context.strokeStyle = {
+      linked:'#2e9e5b', separate:'#d9822b', pending:'#ffce42', interior:'#ffce42',
+    }[mark.status] ?? '#ffce42';
     context.beginPath();
     context.arc(mark.x,mark.y,12,0,2 * Math.PI);
     context.stroke();
+    if (mark.status === 'linked' || mark.status === 'separate') {
+      context.beginPath();
+      context.arc(mark.x,mark.y,5,0,2 * Math.PI);
+      context.stroke();
+    }
   }
+}
+
+// 图块像素缓存：边缘核对只补取尚未载入的邻块，重复核对与整卷浏览都不重复传输。
+export function tileStore(rollId) {
+  const cache = new Map();
+  return {
+    cache,
+    async load(shape) {
+      if (!cache.has(shape.id)) cache.set(shape.id,await tileBytes(rollId,shape));
+      return cache.get(shape.id);
+    },
+    has(id) {
+      return cache.has(id);
+    },
+  };
 }
 
 export async function tileBytes(roll,shape) {
